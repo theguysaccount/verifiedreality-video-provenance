@@ -7,12 +7,15 @@ Checks that robots.txt names this site's sitemap, every sitemap page answers 200
 canonical URL and the security policy, every file the pages load answers 200, and every
 cited source still resolves. It also compares the live build with this checkout: when the live site
 was built from older site code than main has, it writes stale=true to $GITHUB_OUTPUT so the workflow
-can redeploy. Exits 1 on any failure. Sites that refuse automated requests (403/429) are warnings.
+can redeploy. Exits 1 on any failure. A cited link fails the run when it is gone (404, 410, a host
+name that doesn't exist); a site that refuses or throttles robots (401, 403, 418, 429) or is
+temporarily unwell (408, 5xx, timeouts) is a warning.
 """
 import argparse
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -26,12 +29,22 @@ ROOT = Path(__file__).resolve().parent.parent
 REPO_URL = "https://github.com/theguysaccount/verifiedreality-video-provenance"
 UA = f"ExistedByHealthCheck/1.0 (+{REPO_URL})"
 BUILD_INPUTS = ["site", "pipeline"]  # what the deployed files are made from
+REFUSED_OR_TEMPORARY = {401, 403, 408, 418, 429}  # plus every 5xx: the cited page may well be fine
+NO_SUCH_HOST = {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)}  # not EAI_AGAIN, which is temporary
 
 
 def get(url, timeout=30):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Cache-Control": "no-cache"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, r.read().decode("utf-8", errors="replace")
+
+
+def link_is_gone(error):
+    """True when a cited link's error means the page is gone, not that the site refused or is down."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code not in REFUSED_OR_TEMPORARY and error.code < 500
+    reason = getattr(error, "reason", error)
+    return isinstance(reason, socket.gaierror) and reason.errno in NO_SUCH_HOST
 
 
 class Links(HTMLParser):
@@ -156,10 +169,9 @@ def main():
             try:
                 time.sleep(1)
                 get(link, timeout=25)
-            except urllib.error.HTTPError as e:
-                (warnings if e.code in (401, 403, 429) or e.code >= 500 else problems).append(f"cited link {link}: HTTP {e.code}")
             except Exception as e:  # noqa: BLE001
-                warnings.append(f"cited link {link}: {e}")
+                what = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else e
+                (problems if link_is_gone(e) else warnings).append(f"cited link {link}: {what}")
         print(f"checked {len(external)} cited links")
 
     stale = stale_check(base, problems, warnings)
